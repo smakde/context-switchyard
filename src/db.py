@@ -13,11 +13,20 @@ DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localho
 _pool: Optional[ThreadedConnectionPool] = None
 
 def get_connection_pool() -> ThreadedConnectionPool:
-    """Returns or initializes the global thread-safe database connection pool."""
+    """Returns or initializes the global thread-safe database connection pool with retries."""
     global _pool
     if _pool is None:
         logger.info("Initializing ThreadedConnectionPool...")
-        _pool = ThreadedConnectionPool(minconn=2, maxconn=10, dsn=DATABASE_URL)
+        retries = 5
+        for i in range(retries):
+            try:
+                _pool = ThreadedConnectionPool(minconn=2, maxconn=10, dsn=DATABASE_URL)
+                break
+            except psycopg2.OperationalError as e:
+                if i == retries - 1:
+                    raise e
+                logger.warning(f"Database connection failed, retrying in 2s... ({i+1}/{retries})")
+                time.sleep(2)
     return _pool
 
 def close_connection_pool():
