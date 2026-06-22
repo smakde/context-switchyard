@@ -68,15 +68,28 @@ class DockerSandboxManager:
         start_time = time.time()
         
         try:
-            container = self.client.containers.create(
-                image=image,
-                command=command,
-                network_disabled=True,
-                mem_limit="50m",
-                nano_cpus=500000000,
-                cap_drop=["ALL"],
-                security_opt=["no-new-privileges:true"],
-            )
+            try:
+                container = self.client.containers.create(
+                    image=image,
+                    command=command,
+                    network_disabled=True,
+                    mem_limit="50m",
+                    nano_cpus=500000000,
+                    cap_drop=["ALL"],
+                    security_opt=["no-new-privileges:true"],
+                )
+            except ImageNotFound:
+                logger.info(f"Image '{image}' not found locally. Attempting to pull...")
+                self.client.images.pull(image)
+                container = self.client.containers.create(
+                    image=image,
+                    command=command,
+                    network_disabled=True,
+                    mem_limit="50m",
+                    nano_cpus=500000000,
+                    cap_drop=["ALL"],
+                    security_opt=["no-new-privileges:true"],
+                )
             container.start()
 
             # Poll for container exit state to enforce timeout limits
