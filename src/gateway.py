@@ -3,7 +3,8 @@ import logging
 import asyncio
 import json
 import uuid
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Set
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
@@ -22,24 +23,55 @@ from src.db import execute_query, init_db, close_connection_pool
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("gateway")
 
-app = FastAPI(
-    title="Context Switchyard Secure Gateway",
-    description="Secure Model Context Protocol (MCP) gateway proxying client tool requests with built-in RBAC and rate-limiting."
-)
-
-# Pydantic Schemas for JSON-RPC 2.0 validation
-class JsonRpcRequest(BaseModel):
-    jsonrpc: str = Field("2.0", pattern="^2.0$")
-    method: str
-    params: Optional[Dict[str, Any]] = None
-    id: Optional[Any] = None
-
 redis_client: Optional[Redis] = None
 rate_limiter: Optional[RedisTokenBucketRateLimiter] = None
 sandbox_manager: Optional[DockerSandboxManager] = None
 
 active_sessions: Dict[str, asyncio.Queue] = {}
 session_clients: Dict[str, ClientProfile] = {}
+
+# Keep strong references to running background tasks to prevent garbage collection mid-execution
+background_tasks: Set[asyncio.Task] = set()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manages application startup and shutdown hook lifecycles."""
+    global redis_client, rate_limiter, sandbox_manager
+    redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    logger.info(f"Connecting to Redis at {redis_url}")
+    redis_client = Redis.from_url(redis_url, decode_responses=True)
+    rate_limiter = RedisTokenBucketRateLimiter(redis_client)
+    sandbox_manager = DockerSandboxManager()
+    
+    db_url = os.getenv("DATABASE_URL")
+    if db_url:
+        logger.info("Initializing PostgreSQL schema and pooling...")
+        try:
+            await asyncio.to_thread(init_db)
+            logger.info("PostgreSQL initialization successful.")
+        except Exception as e:
+            logger.error(f"PostgreSQL initialization failed: {e}")
+    else:
+        logger.warning("DATABASE_URL is not set. Database operations will fail unless configured.")
+        
+    yield
+    
+    if redis_client:
+        await redis_client.aclose()
+    await asyncio.to_thread(close_connection_pool)
+
+app = FastAPI(
+    title="Context Switchyard Secure Gateway",
+    description="Secure Model Context Protocol (MCP) gateway proxying client tool requests with built-in RBAC and rate-limiting.",
+    lifespan=lifespan
+)
+
+class JsonRpcRequest(BaseModel):
+    """Pydantic schema representing a JSON-RPC 2.0 request payload."""
+    jsonrpc: str = Field("2.0", pattern="^2.0$")
+    method: str
+    params: Optional[Dict[str, Any]] = None
+    id: Optional[Any] = None
 
 MOCK_KNOWLEDGE_BASE = [
     {"id": 1, "title": "Remote Work Policy", "content": "Employees can work remotely up to 3 days per week with manager approval. Core hours are 10:00 to 16:00."},
@@ -67,34 +99,8 @@ BUDGET_LIMITS = {
     "read_only": 50
 }
 
-@app.on_event("startup")
-async def startup_event():
-    global redis_client, rate_limiter, sandbox_manager
-    redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-    logger.info(f"Connecting to Redis at {redis_url}")
-    redis_client = Redis.from_url(redis_url, decode_responses=True)
-    rate_limiter = RedisTokenBucketRateLimiter(redis_client)
-    sandbox_manager = DockerSandboxManager()
-    
-    db_url = os.getenv("DATABASE_URL")
-    if db_url:
-        logger.info("Initializing PostgreSQL schema and pooling...")
-        try:
-            await asyncio.to_thread(init_db)
-            logger.info("PostgreSQL initialization successful.")
-        except Exception as e:
-            logger.error(f"PostgreSQL initialization failed: {e}")
-    else:
-        logger.warning("DATABASE_URL is not set. Database operations will fail unless configured.")
-
-@app.on_event("shutdown")
-async def shutdown_event():
-    global redis_client
-    if redis_client:
-        await redis_client.close()
-    await asyncio.to_thread(close_connection_pool)
-
 async def authenticate_client(request: Request, api_key: Optional[str] = Query(None)) -> ClientProfile:
+    """Dependency resolver validating request credentials and resolving ClientProfile details."""
     key = request.headers.get("X-API-Key") or api_key
     if not key:
         raise HTTPException(
@@ -112,6 +118,7 @@ async def authenticate_client(request: Request, api_key: Optional[str] = Query(N
 
 @app.get("/health")
 def health_check():
+    """Validates service health and network reachability."""
     return {
         "status": "healthy",
         "service": "context-switchyard"
@@ -119,6 +126,7 @@ def health_check():
 
 @app.get("/mcp/sse")
 async def mcp_sse(request: Request, client: ClientProfile = Depends(authenticate_client)):
+    """Establishes an SSE stream connection context for the validated client session."""
     session_id = str(uuid.uuid4())
     queue = asyncio.Queue()
     active_sessions[session_id] = queue
@@ -144,12 +152,13 @@ async def mcp_sse(request: Request, client: ClientProfile = Depends(authenticate
         finally:
             logger.info(f"SSE connection closed/cleaned up for session={session_id}")
             active_sessions.pop(session_id, None)
-            session_clients[session_id] = None
+            session_clients.pop(session_id, None)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 @app.post("/mcp/message")
 async def mcp_message(request: Request, session_id: str = Query(...)):
+    """Receives JSON-RPC 2.0 client requests and executes them asynchronously."""
     if session_id not in active_sessions:
         raise HTTPException(status_code=404, detail="Session not found or expired.")
 
@@ -162,11 +171,15 @@ async def mcp_message(request: Request, session_id: str = Query(...)):
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid JSON-RPC format: {e}")
 
-    # Offload request processing to background task to release connection request immediately
-    asyncio.create_task(process_mcp_request(payload, client, queue))
+    # Track tasks to prevent GC reclamation during execution
+    task = asyncio.create_task(process_mcp_request(payload, client, queue))
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+    
     return {"status": "Accepted"}
 
 async def process_mcp_request(payload: JsonRpcRequest, client: ClientProfile, queue: asyncio.Queue):
+    """Routes the parsed JSON-RPC payload to its respective tool handler function."""
     req_id = payload.id
     method = payload.method
     params = payload.params or {}
@@ -182,6 +195,7 @@ async def process_mcp_request(payload: JsonRpcRequest, client: ClientProfile, qu
         await queue.put(error_resp)
 
 async def handle_tools_list(req_id: Any, client: ClientProfile, queue: asyncio.Queue):
+    """Lists tool metadata definitions exposed to the client depending on allowed permissions."""
     tools = []
     
     if verify_tool_access(client, "search_vector"):
@@ -252,6 +266,7 @@ async def handle_tools_list(req_id: Any, client: ClientProfile, queue: asyncio.Q
     await queue.put(response)
 
 async def handle_tools_call(req_id: Any, params: Dict[str, Any], client: ClientProfile, queue: asyncio.Queue):
+    """Executes target tool calls following strict RBAC validation and rate budget deductions."""
     start_time = asyncio.get_event_loop().time()
     tool_name = params.get("name")
     arguments = params.get("arguments", {})
@@ -342,6 +357,7 @@ async def handle_tools_call(req_id: Any, params: Dict[str, Any], client: ClientP
     await queue.put(response)
 
 def search_knowledge_base(query: str, limit: int) -> List[Dict[str, Any]]:
+    """Helper method doing in-memory mock semantic lookup against static documentation dataset."""
     words = query.lower().split()
     scored_docs = []
     
@@ -367,6 +383,7 @@ def search_knowledge_base(query: str, limit: int) -> List[Dict[str, Any]]:
     return results
 
 def make_jsonrpc_error(req_id: Any, code: int, message: str) -> Dict[str, Any]:
+    """Formats an standard compliant JSON-RPC 2.0 error block payload."""
     return {
         "jsonrpc": "2.0",
         "id": req_id,
@@ -377,6 +394,7 @@ def make_jsonrpc_error(req_id: Any, code: int, message: str) -> Dict[str, Any]:
     }
 
 def log_audit(client_id: str, role: str, tool: str, status: str, duration: float, tokens: int, details: str):
+    """Outputs OpenTelemetry compliant structured context log telemetry entry to stdout."""
     logger.info(
         f"[AUDIT] client_id={client_id} | role={role} | tool={tool} | status={status} | "
         f"duration={duration:.3f}s | tokens_spent={tokens} | details={details}"

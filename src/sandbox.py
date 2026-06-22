@@ -10,8 +10,11 @@ logger = logging.getLogger(__name__)
 class DockerSandboxManager:
     """
     Manages ephemeral, constrained Docker containers to execute untrusted scripts safely.
-    Applies constraints: memory limit, CPU quotas, network drop, capabilities drops, and new privilege prevention.
+    
+    Enforces strict security profiles including CPU shares, memory caps, network disablement,
+    capability drops, and privilege escalation prevention.
     """
+    
     def __init__(self, image_python: str = "python:3.11-alpine", image_shell: str = "alpine:latest"):
         self.image_python = image_python
         self.image_shell = image_shell
@@ -22,6 +25,17 @@ class DockerSandboxManager:
             self.client = None
 
     def run_script(self, code: str, language: str = "python", timeout: float = 5.0) -> Dict[str, Any]:
+        """
+        Runs the provided script in an isolated Docker container with strict constraints.
+        
+        Args:
+            code: The source code or script to execute.
+            language: The programming language runtime ('python' or 'shell').
+            timeout: Maximum allowed execution time in seconds.
+            
+        Returns:
+            A dictionary containing exit_code, stdout, stderr, error, and execution duration.
+        """
         if not self.client:
             return {
                 "exit_code": -1,
@@ -46,7 +60,7 @@ class DockerSandboxManager:
                 "duration": 0.0
             }
 
-        # Encode code payload in base64 to completely mitigate shell escaping and injection vulnerabilities
+        # Encode code in base64 to prevent shell escaping and injection bypasses
         encoded_code = base64.b64encode(code.encode("utf-8")).decode("utf-8")
         command = ["sh", "-c", f"echo {encoded_code} | base64 -d | {interpreter}"]
 
@@ -65,7 +79,7 @@ class DockerSandboxManager:
             )
             container.start()
 
-            # Poll for completion to enforce execution timeout bounds
+            # Poll for container exit state to enforce timeout limits
             elapsed = 0.0
             while elapsed < timeout:
                 container.reload()
@@ -91,8 +105,8 @@ class DockerSandboxManager:
             result = container.wait()
             exit_code = result.get("StatusCode", 0)
             
-            stdout = container.logs(stdout=True, stderr=False).decode("utf-8")
-            stderr = container.logs(stdout=False, stderr=True).decode("utf-8")
+            stdout = container.logs(stdout=True, stderr=False).decode("utf-8", errors="replace")
+            stderr = container.logs(stdout=False, stderr=True).decode("utf-8", errors="replace")
             
             return {
                 "exit_code": exit_code,

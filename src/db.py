@@ -10,11 +10,14 @@ logger = logging.getLogger(__name__)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/enterprise")
 
-# Global connection pool instance
 _pool: Optional[ThreadedConnectionPool] = None
 
 def get_connection_pool() -> ThreadedConnectionPool:
-    """Returns or initializes the global thread-safe database connection pool with retries."""
+    """
+    Returns or initializes the global thread-safe database connection pool.
+    
+    Includes a retry loop to tolerate startup race conditions (e.g. Postgres boot time).
+    """
     global _pool
     if _pool is None:
         logger.info("Initializing ThreadedConnectionPool...")
@@ -30,16 +33,20 @@ def get_connection_pool() -> ThreadedConnectionPool:
                 time.sleep(2)
     return _pool
 
-def close_connection_pool():
-    """Closes all connections in the database pool."""
+def close_connection_pool() -> None:
+    """Closes all active connections in the database connection pool."""
     global _pool
     if _pool is not None:
         logger.info("Closing ThreadedConnectionPool...")
         _pool.closeall()
         _pool = None
 
-def init_db():
-    """Enforces target schema creation and seeds it with mock reference dataset."""
+def init_db() -> None:
+    """
+    Creates the mock schema and seeds it with reference dataset.
+    
+    Expected to run once on application startup.
+    """
     pool = get_connection_pool()
     conn = pool.getconn()
     try:
@@ -120,13 +127,17 @@ def init_db():
                 conn.commit()
     except Exception as e:
         conn.rollback()
-        logger.error(f"Failed schema setup: {e}")
+        logger.error(f"Failed mock database schema setup: {e}")
         raise e
     finally:
         pool.putconn(conn)
 
 def execute_query(sql: str, params: Optional[tuple] = None) -> List[Dict[str, Any]]:
-    """Acquires a pooled connection to execute the SQL query safely and returns results as dicts."""
+    """
+    Executes a read or write SQL query against the connection pool.
+    
+    Ensures safe resource acquisition and transaction committing/rollback.
+    """
     pool = get_connection_pool()
     conn = pool.getconn()
     try:
