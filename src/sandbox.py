@@ -92,8 +92,8 @@ class DockerSandboxManager:
             if container.status != "exited":
                 try:
                     container.kill()
-                except Exception:
-                    pass
+                except APIError as e:
+                    logger.debug(f"Failed to kill container (likely already terminated): {e}")
                 return {
                     "exit_code": -1,
                     "stdout": "",
@@ -144,5 +144,5 @@ class DockerSandboxManager:
             if container:
                 try:
                     container.remove(force=True)
-                except Exception:
-                    pass
+                except APIError as e:
+                    logger.debug(f"Failed to force remove container: {e}")

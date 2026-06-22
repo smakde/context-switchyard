@@ -1,6 +1,5 @@
 import unittest
 import asyncio
-import sys
 import os
 import json
 import httpx
@@ -8,9 +7,6 @@ import threading
 import uvicorn
 import socket
 import time
-
-# Adjust path to import src
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from src.gateway import app
 

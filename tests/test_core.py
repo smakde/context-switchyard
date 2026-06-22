@@ -1,11 +1,6 @@
 import unittest
 import asyncio
-import sys
-import os
 from redis.asyncio import Redis
-
-# Adjust path to import src
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from src.rbac import (
     get_client_by_api_key,
